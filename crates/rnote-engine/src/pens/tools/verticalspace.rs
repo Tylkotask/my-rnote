@@ -1,5 +1,7 @@
 // Imports
 use super::ToolsState;
+use crate::document::Background;
+use crate::document::background::PatternStyle;
 use crate::engine::{EngineView, EngineViewMut};
 use crate::store::StrokeKey;
 use crate::{DrawableOnDoc, WidgetFlags};
@@ -11,6 +13,21 @@ use rnote_compose::ext::{AabbExt, Vector2Ext};
 use rnote_compose::penevent::PenProgress;
 use rnote_compose::{EventResult, PenEvent, color};
 use std::time::Instant;
+
+fn snap_y_to_background_lines(y: f64, background: &Background) -> Option<f64> {
+    match background.pattern {
+        PatternStyle::Grid | PatternStyle::Lines => {
+            let spacing = background.pattern_size[1];
+            if spacing > 0.0 && spacing.is_finite() {
+                let snapped = (y / spacing).round() * spacing;
+                Some(if snapped == 0.0 { 0.0 } else { snapped })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct VerticalSpaceTool {
@@ -53,8 +70,13 @@ impl VerticalSpaceTool {
 
         let result = match (&mut self.state, event) {
             (ToolsState::Idle, PenEvent::Down { element, .. }) => {
-                self.start_pos_y = element.pos[1];
-                self.pos_y = element.pos[1];
+                let start_pos_y = snap_y_to_background_lines(
+                    element.pos[1],
+                    &engine_view.document.config.background,
+                )
+                .unwrap_or(element.pos[1]);
+                self.start_pos_y = start_pos_y;
+                self.pos_y = start_pos_y;
                 let pos_x = element.pos[0];
                 let limit_movement_horizontal_borders = engine_view
                     .config
@@ -108,7 +130,12 @@ impl VerticalSpaceTool {
                 progress: PenProgress::Idle,
             },
             (ToolsState::Active, PenEvent::Down { element, .. }) => {
-                let y_offset = if (element.pos[1] - self.start_pos_y).abs()
+                let y_offset = if let Some(snapped_y) = snap_y_to_background_lines(
+                    element.pos[1],
+                    &engine_view.document.config.background,
+                ) {
+                    snapped_y - self.pos_y
+                } else if (element.pos[1] - self.start_pos_y).abs()
                     < VerticalSpaceTool::SNAP_START_POS_DIST
                 {
                     self.start_pos_y - self.pos_y
@@ -291,5 +318,268 @@ impl DrawableOnDoc for VerticalSpaceTool {
         );
         cx.restore().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use crate::strokes::{ShapeStroke, Stroke};
+    use approx::assert_relative_eq;
+    use rnote_compose::Style;
+    use rnote_compose::penpath::Element;
+    use rnote_compose::shapes::{Line, Shape, Shapeable};
+    use std::collections::HashSet;
+
+    fn insert_line_stroke(engine: &mut Engine, y_start: f64, y_end: f64) -> StrokeKey {
+        let stroke = Stroke::ShapeStroke(ShapeStroke::new(
+            Shape::Line(Line {
+                start: Vector2::new(50.0, y_start),
+                end: Vector2::new(150.0, y_end),
+            }),
+            Style::default(),
+        ));
+        engine.store.insert_stroke(stroke, None)
+    }
+
+    fn down_event(x: f64, y: f64) -> PenEvent {
+        PenEvent::Down {
+            element: Element::new(Vector2::new(x, y), Element::PRESSURE_DEFAULT),
+            modifier_keys: HashSet::new(),
+        }
+    }
+
+    fn up_event(x: f64, y: f64) -> PenEvent {
+        PenEvent::Up {
+            element: Element::new(Vector2::new(x, y), Element::PRESSURE_DEFAULT),
+            modifier_keys: HashSet::new(),
+        }
+    }
+
+    fn handle_event(
+        tool: &mut VerticalSpaceTool,
+        engine: &mut Engine,
+        event: PenEvent,
+        now: Instant,
+    ) -> (EventResult<PenProgress>, WidgetFlags) {
+        #[cfg(feature = "ui")]
+        let mut audioplayer = None;
+        let mut config = engine.config.write();
+        let mut engine_view = EngineViewMut {
+            tasks_tx: engine.engine_tasks_tx(),
+            config: &mut config,
+            document: &mut engine.document,
+            store: &mut engine.store,
+            camera: &mut engine.camera,
+            #[cfg(feature = "ui")]
+            audioplayer: &mut audioplayer,
+            animation: &mut engine.animation,
+        };
+        tool.handle_event(event, now, &mut engine_view)
+    }
+
+    #[test]
+    fn snap_y_to_background_lines_patterns_and_edge_cases() {
+        let mut bg = Background {
+            pattern: PatternStyle::Grid,
+            pattern_size: Vector2::new(32.0, 32.0),
+            ..Default::default()
+        };
+
+        assert_relative_eq!(snap_y_to_background_lines(100.0, &bg).unwrap(), 96.0);
+        assert_relative_eq!(snap_y_to_background_lines(150.0, &bg).unwrap(), 160.0);
+        assert_relative_eq!(snap_y_to_background_lines(-30.0, &bg).unwrap(), -32.0);
+        assert_relative_eq!(snap_y_to_background_lines(0.0, &bg).unwrap(), 0.0);
+
+        let neg_zero_snapped = snap_y_to_background_lines(-1.0, &bg).unwrap();
+        assert_eq!(neg_zero_snapped.to_bits(), 0.0_f64.to_bits());
+
+        bg.pattern = PatternStyle::Lines;
+        bg.pattern_size = Vector2::new(64.0, 24.0);
+        assert_relative_eq!(snap_y_to_background_lines(35.0, &bg).unwrap(), 24.0);
+        assert_relative_eq!(snap_y_to_background_lines(37.0, &bg).unwrap(), 48.0);
+        assert_relative_eq!(snap_y_to_background_lines(-13.0, &bg).unwrap(), -24.0);
+
+        for pattern in [
+            PatternStyle::None,
+            PatternStyle::Dots,
+            PatternStyle::IsometricGrid,
+            PatternStyle::IsometricDots,
+        ] {
+            bg.pattern = pattern;
+            assert_eq!(snap_y_to_background_lines(100.0, &bg), None);
+        }
+
+        bg.pattern = PatternStyle::Grid;
+        for invalid_spacing in [0.0, -8.0, f64::NAN, f64::INFINITY] {
+            bg.pattern_size = Vector2::new(32.0, invalid_spacing);
+            assert_eq!(snap_y_to_background_lines(100.0, &bg), None);
+        }
+    }
+
+    #[test]
+    fn vertical_space_snaps_start_and_end_to_grid_when_snap_positions_disabled() {
+        let mut engine = Engine::default();
+        engine.config.write().snap_positions = false;
+        engine.document.config.background.pattern = PatternStyle::Grid;
+        engine.document.config.background.pattern_size = Vector2::new(32.0, 32.0);
+
+        let above_key = insert_line_stroke(&mut engine, 40.0, 50.0);
+        let below_key = insert_line_stroke(&mut engine, 128.0, 160.0);
+        let above_orig_y = engine
+            .store
+            .get_stroke_ref(above_key)
+            .unwrap()
+            .bounds()
+            .mins[1];
+        let below_orig_y = engine
+            .store
+            .get_stroke_ref(below_key)
+            .unwrap()
+            .bounds()
+            .mins[1];
+
+        let mut tool = VerticalSpaceTool::default();
+        let now = Instant::now();
+
+        let (res, _) = handle_event(&mut tool, &mut engine, down_event(50.0, 100.0), now);
+        assert_eq!(res.progress, PenProgress::InProgress);
+        assert_relative_eq!(tool.start_pos_y, 96.0);
+        assert_relative_eq!(tool.pos_y, 96.0);
+
+        let (res, _) = handle_event(&mut tool, &mut engine, down_event(50.0, 150.0), now);
+        assert_eq!(res.progress, PenProgress::InProgress);
+        assert_relative_eq!(tool.pos_y, 160.0);
+        assert_relative_eq!(
+            engine
+                .store
+                .get_stroke_ref(above_key)
+                .unwrap()
+                .bounds()
+                .mins[1],
+            above_orig_y
+        );
+        assert_relative_eq!(
+            engine
+                .store
+                .get_stroke_ref(below_key)
+                .unwrap()
+                .bounds()
+                .mins[1]
+                - below_orig_y,
+            64.0
+        );
+
+        let _ = handle_event(&mut tool, &mut engine, down_event(50.0, 105.0), now);
+        assert_relative_eq!(tool.pos_y, 96.0);
+        assert_relative_eq!(
+            engine
+                .store
+                .get_stroke_ref(below_key)
+                .unwrap()
+                .bounds()
+                .mins[1],
+            below_orig_y
+        );
+
+        let _ = handle_event(&mut tool, &mut engine, down_event(50.0, 70.0), now);
+        assert_relative_eq!(tool.pos_y, 64.0);
+        assert_relative_eq!(
+            engine
+                .store
+                .get_stroke_ref(below_key)
+                .unwrap()
+                .bounds()
+                .mins[1]
+                - below_orig_y,
+            -32.0
+        );
+
+        let (res, _) = handle_event(&mut tool, &mut engine, up_event(50.0, 70.0), now);
+        assert_eq!(res.progress, PenProgress::Finished);
+        assert!(matches!(tool.state, ToolsState::Idle));
+        assert_relative_eq!(tool.start_pos_y, 0.0);
+        assert_relative_eq!(tool.pos_y, 0.0);
+    }
+
+    #[test]
+    fn vertical_space_snaps_to_lines_with_small_spacing() {
+        let mut engine = Engine::default();
+        engine.config.write().snap_positions = false;
+        engine.document.config.background.pattern = PatternStyle::Lines;
+        engine.document.config.background.pattern_size = Vector2::new(32.0, 8.0);
+
+        let below_key = insert_line_stroke(&mut engine, 128.0, 160.0);
+        let below_orig_y = engine
+            .store
+            .get_stroke_ref(below_key)
+            .unwrap()
+            .bounds()
+            .mins[1];
+
+        let mut tool = VerticalSpaceTool::default();
+        let now = Instant::now();
+
+        let _ = handle_event(&mut tool, &mut engine, down_event(50.0, 99.0), now);
+        assert_relative_eq!(tool.start_pos_y, 96.0);
+        assert_relative_eq!(tool.pos_y, 96.0);
+
+        let _ = handle_event(&mut tool, &mut engine, down_event(50.0, 104.0), now);
+        assert_relative_eq!(tool.pos_y, 104.0);
+        assert_relative_eq!(
+            engine
+                .store
+                .get_stroke_ref(below_key)
+                .unwrap()
+                .bounds()
+                .mins[1]
+                - below_orig_y,
+            8.0
+        );
+
+        let (res, _) = handle_event(&mut tool, &mut engine, up_event(50.0, 104.0), now);
+        assert_eq!(res.progress, PenProgress::Finished);
+    }
+
+    #[test]
+    fn vertical_space_does_not_snap_non_line_backgrounds_when_snap_positions_disabled() {
+        for pattern in [PatternStyle::None, PatternStyle::Dots] {
+            let mut engine = Engine::default();
+            engine.config.write().snap_positions = false;
+            engine.document.config.background.pattern = pattern;
+            engine.document.config.background.pattern_size = Vector2::new(32.0, 32.0);
+
+            let below_key = insert_line_stroke(&mut engine, 128.0, 160.0);
+            let below_orig_y = engine
+                .store
+                .get_stroke_ref(below_key)
+                .unwrap()
+                .bounds()
+                .mins[1];
+
+            let mut tool = VerticalSpaceTool::default();
+            let now = Instant::now();
+
+            let _ = handle_event(&mut tool, &mut engine, down_event(50.0, 100.0), now);
+            assert_relative_eq!(tool.start_pos_y, 100.0);
+            assert_relative_eq!(tool.pos_y, 100.0);
+
+            let _ = handle_event(&mut tool, &mut engine, down_event(50.0, 147.0), now);
+            assert_relative_eq!(tool.pos_y, 147.0);
+            assert_relative_eq!(
+                engine
+                    .store
+                    .get_stroke_ref(below_key)
+                    .unwrap()
+                    .bounds()
+                    .mins[1]
+                    - below_orig_y,
+                47.0
+            );
+
+            let (res, _) = handle_event(&mut tool, &mut engine, up_event(50.0, 147.0), now);
+            assert_eq!(res.progress, PenProgress::Finished);
+        }
     }
 }
